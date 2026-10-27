@@ -116,6 +116,141 @@ config.key_tables = {
 	},
 }
 
+-- Move pane to another workspace =========
+-- Panes only move within their own domain (local or mux server). They land as
+-- a new tab of the workspace's window; a window is only created when the
+-- workspace has none yet.
+local NEW_WORKSPACE = "__new__"
+local MUX_DOMAIN = "unix"
+
+local function mux_cli(args)
+	local cmd = { wezterm.executable_dir .. "/wezterm.exe", "cli", "--prefer-mux" }
+	for _, a in ipairs(args) do
+		table.insert(cmd, a)
+	end
+	local ok, stdout, stderr = wezterm.run_child_process(cmd)
+	if not ok then
+		wezterm.log_error("wezterm cli " .. table.concat(args, " ") .. ": " .. stderr)
+	end
+	return ok, stdout
+end
+
+-- The GUI numbers panes and windows differently from the mux server, but the
+-- server knows which of its panes this GUI has focused.
+local function server_focused_pane()
+	local ok, out = mux_cli({ "list-clients", "--format", "json" })
+	if ok then
+		for _, client in ipairs(wezterm.json_parse(out)) do
+			if client.pid == wezterm.procinfo.pid() then
+				return client.focused_pane_id
+			end
+		end
+	end
+end
+
+local function move_server_pane(pane_id, workspace)
+	local ok, out = mux_cli({ "list", "--format", "json" })
+	if not ok then
+		return
+	end
+	local target
+	for _, p in ipairs(wezterm.json_parse(out)) do
+		if p.workspace == workspace and (not target or p.window_id < target) then
+			target = p.window_id
+		end
+	end
+	local args = { "move-pane-to-new-tab", "--pane-id", tostring(pane_id) }
+	if target then
+		table.insert(args, "--window-id")
+		table.insert(args, tostring(target))
+	else
+		for _, a in ipairs({ "--new-window", "--workspace", workspace }) do
+			table.insert(args, a)
+		end
+	end
+	if mux_cli(args) then
+		-- The GUI keeps a stale copy of moved panes until it re-attaches.
+		local domain = wezterm.mux.get_domain(MUX_DOMAIN)
+		domain:detach()
+		domain:attach()
+	end
+end
+
+local function move_local_pane(pane, workspace)
+	for _, w in ipairs(wezterm.mux.all_windows()) do
+		if w:get_workspace() == workspace then
+			-- The Lua API cannot target an existing window; the CLI can.
+			wezterm.background_child_process({
+				wezterm.executable_dir .. "/wezterm.exe",
+				"cli",
+				"move-pane-to-new-tab",
+				"--pane-id",
+				tostring(pane:pane_id()),
+				"--window-id",
+				tostring(w:window_id()),
+			})
+			return
+		end
+	end
+	pane:move_to_new_window(workspace)
+end
+
+local move_pane_to_workspace = wezterm.action_callback(function(window, pane)
+	-- Resolved now: while the selector is open the server may see another focus.
+	local server_pane
+	if pane:get_domain_name() == MUX_DOMAIN then
+		server_pane = server_focused_pane()
+		if not server_pane then
+			window:toast_notification("wezterm", "Could not find this pane on the mux server", nil, 4000)
+			return
+		end
+	end
+	local function move_pane(workspace)
+		if server_pane then
+			move_server_pane(server_pane, workspace)
+		else
+			move_local_pane(pane, workspace)
+		end
+	end
+
+	local current = window:active_workspace()
+	local choices = {}
+	for _, name in ipairs(wezterm.mux.get_workspace_names()) do
+		if name ~= current then
+			table.insert(choices, { id = name, label = name })
+		end
+	end
+	table.insert(choices, { id = NEW_WORKSPACE, label = "+ New workspace" })
+	window:perform_action(
+		wezterm.action.InputSelector({
+			title = "Move pane to workspace",
+			choices = choices,
+			fuzzy = true,
+			action = wezterm.action_callback(function(win, p, id)
+				if not id then
+					return
+				end
+				if id ~= NEW_WORKSPACE then
+					move_pane(id)
+					return
+				end
+				win:perform_action(
+					wezterm.action.PromptInputLine({
+						description = "New workspace name",
+						action = wezterm.action_callback(function(_, _, line)
+							if line and line ~= "" then
+								move_pane(line)
+							end
+						end),
+					}),
+					p
+				)
+			end),
+		}),
+		pane
+	)
+end)
+
 config.leader = { key = "F8" }
 config.disable_default_key_bindings = true
 config.keys = {
@@ -176,6 +311,8 @@ config.keys = {
 			end),
 		}),
 	},
+	-- Move pane to another workspace
+	{ key = "m", mods = "LEADER", action = move_pane_to_workspace },
 	-- Attach to muxer
 	{ key = "a", mods = "LEADER", action = wezterm.action.AttachDomain("unix") },
 	-- Detach the current pane's domain (local muxer or SSH); it keeps running there
