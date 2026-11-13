@@ -23,17 +23,17 @@ function e {
 
     $wezArgs = switch ($PSCmdlet.ParameterSetName) {
         'SplitRight' {
-            $a = @('cli', 'split-pane', '--right', '--cwd', $cwd)
+            $a = @('cli', '--no-auto-start', 'split-pane', '--right', '--cwd', $cwd)
             if ($Percent) { $a += @('--percent', $Percent) }
             $a
         }
         'SplitDown' {
-            $a = @('cli', 'split-pane', '--bottom', '--cwd', $cwd)
+            $a = @('cli', '--no-auto-start', 'split-pane', '--bottom', '--cwd', $cwd)
             if ($Percent) { $a += @('--percent', $Percent) }
             $a
         }
         default {
-            @('cli', 'spawn', '--cwd', $cwd)
+            @('cli', '--no-auto-start', 'spawn', '--cwd', $cwd)
         }
     }
 
@@ -41,5 +41,22 @@ function e {
     $wezArgs += $Editor
     $wezArgs += $Path
 
-    & wezterm @wezArgs
+    # wezterm cli forwards its environment to the new pane; Claude Code's session
+    # markers there make any claude started in it a child that saves no transcript.
+    $hidden = @{}
+    Get-ChildItem Env: | Where-Object {
+        ($_.Name -like 'CLAUDE*' -or $_.Name -eq 'AI_AGENT') -and
+        $_.Name -ne 'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE' -and
+        -not [Environment]::GetEnvironmentVariable($_.Name, 'User')
+    } | ForEach-Object { $hidden[$_.Name] = $_.Value }
+    $sock = $env:WEZTERM_UNIX_SOCKET
+    if ($sock -and -not (Test-Path -LiteralPath $sock)) { $hidden['WEZTERM_UNIX_SOCKET'] = $sock }
+
+    try {
+        foreach ($name in $hidden.Keys) { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
+        & wezterm @wezArgs
+    }
+    finally {
+        foreach ($name in $hidden.Keys) { Set-Item "Env:$name" $hidden[$name] }
+    }
 }

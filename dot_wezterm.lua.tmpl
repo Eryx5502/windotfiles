@@ -124,7 +124,7 @@ local NEW_WORKSPACE = "__new__"
 local MUX_DOMAIN = "unix"
 
 local function mux_cli(args)
-	local cmd = { wezterm.executable_dir .. "/wezterm.exe", "cli", "--prefer-mux" }
+	local cmd = { wezterm.executable_dir .. "/wezterm.exe", "cli", "--no-auto-start", "--prefer-mux" }
 	for _, a in ipairs(args) do
 		table.insert(cmd, a)
 	end
@@ -183,6 +183,7 @@ local function move_local_pane(pane, workspace)
 			wezterm.background_child_process({
 				wezterm.executable_dir .. "/wezterm.exe",
 				"cli",
+				"--no-auto-start",
 				"move-pane-to-new-tab",
 				"--pane-id",
 				tostring(pane:pane_id()),
