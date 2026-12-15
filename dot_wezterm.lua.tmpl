@@ -399,7 +399,7 @@ config.window_padding = {
 	bottom = 0,
 }
 
-config.default_workspace = "{{ .workspacePrefix }}claude"
+config.default_workspace = "{{ .workspacePrefix }}mantis"
 config.window_decorations = "RESIZE"
 -- config.window_background_opacity = 0.97
 
@@ -429,9 +429,9 @@ config.quick_select_patterns = {
 -- Mux startup: create default workspaces
 wezterm.on("mux-startup", function()
 	local mux = wezterm.mux
-	-- Only pin the cwd where the dev root exists: spawning into a missing directory fails.
-	local dev_root = "{{ .dev.root | replace "\\" "/" }}"
-	mux.spawn_window({ workspace = "{{ .workspacePrefix }}claude", cwd = #wezterm.glob(dev_root) > 0 and dev_root or nil })
+	-- Only pin the cwd where it exists: spawning into a missing directory fails.
+	local dev_root = "{{ .dev.root | replace "\\" "/" }}/dotnet"
+	mux.spawn_window({ workspace = "{{ .workspacePrefix }}mantis", cwd = #wezterm.glob(dev_root) > 0 and dev_root or nil })
 end)
 
 -- Plugins =================
@@ -445,31 +445,315 @@ smart_splits.apply_to_config(config, {
 	},
 })
 
-{{ if .workspacePrefix -}}
+-- Workspace switching =========
 local workspace_switcher = wezterm.plugin.require("https://github.com/MLFlexer/smart_workspace_switcher.wezterm")
-workspace_switcher.apply_to_config(config)
--- The switcher names a folder's workspace after its label, so prefixing the zoxide
--- labels prefixes the workspaces it creates. Entries whose prefixed workspace is
--- already open are dropped, as the plugin does for unprefixed ones.
+
+-- Folder workspaces are named after their zoxide label, so prefixing the label
+-- prefixes every workspace this machine creates.
 local workspace_prefix = "{{ .workspacePrefix }}"
-local get_zoxide_elements = workspace_switcher.choices.get_zoxide_elements
+
+-- zoxide's own existence check stats every entry and stalls for seconds on the Z: network share,
+-- so query with --all and check local drives here instead.
+local function zoxide_dirs()
+	local ok, stdout = wezterm.run_child_process({ "zoxide", "query", "-l", "--all" })
+	if not ok then
+		return {}
+	end
+	local dirs = {}
+	for _, path in ipairs(wezterm.split_by_newlines(stdout)) do
+		local is_network = path:match("^[Zz]:") ~= nil
+		local glob_safe = path:gsub("[%[%]%*%?]", "[%0]")
+		if is_network or #wezterm.glob(glob_safe) > 0 then
+			local label = path
+			if path:sub(1, #wezterm.home_dir) == wezterm.home_dir then
+				label = "~" .. path:sub(#wezterm.home_dir + 1)
+			end
+			table.insert(dirs, { path = path, label = workspace_prefix .. label, is_network = is_network })
+		end
+	end
+	return dirs
+end
+
 workspace_switcher.choices.get_zoxide_elements = function(choice_table, opts)
-	local first_new = #choice_table + 1
-	get_zoxide_elements(choice_table, opts)
 	local open = (opts and opts.workspace_ids) or {}
-	for i = #choice_table, first_new, -1 do
-		local label = workspace_prefix .. choice_table[i].label
-		if open[label] then
-			table.remove(choice_table, i)
-		else
-			choice_table[i].label = label
+	for _, d in ipairs(zoxide_dirs()) do
+		if not open[d.label] then
+			table.insert(choice_table, { id = d.path, label = d.label })
 		end
 	end
 	return choice_table
 end
-{{- else -}}
-wezterm.plugin.require("https://github.com/MLFlexer/smart_workspace_switcher.wezterm").apply_to_config(config)
-{{- end }}
+
+table.insert(config.keys, { key = "s", mods = "LEADER", action = workspace_switcher.switch_workspace() })
+
+-- fzf picker with previews =========
+-- fzf runs directly in a zoomed split (no shell, so it opens fast). Every entry carries a hidden
+-- OSC 1337 SetUserVar sequence that is echoed on accept; user-var-changed then does the switch.
+-- The pane must outlive the echo: the GUI only sees vars of panes still alive on the mux server,
+-- so it waits in `timeout` and the handler ends that wait with a keypress.
+local PICK_VAR = "workspace_pick"
+local PICKER_FONT_SIZE = 7
+local picker_pane_id = nil
+local picker_saved_overrides = nil
+local picker_dir = (os.getenv("TEMP") or wezterm.home_dir) .. "\\wezterm-ws-picker"
+local picker_preview_cmd = picker_dir .. "\\preview.cmd"
+local picker_list = picker_dir .. "\\list.txt"
+
+local PREVIEW_SCRIPT = table.concat({
+	"@echo off",
+	"chcp 65001 >nul",
+	'if "%~1"=="ws" type "%~2"',
+	'if "%~1"=="ws" exit /b',
+	'if "%~1"=="net" echo Network share: preview skipped.',
+	'if "%~1"=="net" exit /b',
+	'dir /b /ogn "%~2"',
+	"echo.",
+	'git -C "%~2" -c color.status=always status -sb 2>nul',
+	"echo.",
+	'echo %~2',
+}, "\r\n")
+
+local function base64(s)
+	local chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	return (
+		(s:gsub(".", function(c)
+			local byte, bits = c:byte(), ""
+			for i = 8, 1, -1 do
+				bits = bits .. (byte % 2 ^ i - byte % 2 ^ (i - 1) > 0 and "1" or "0")
+			end
+			return bits
+		end) .. "0000"):gsub("%d%d%d?%d?%d?%d?", function(bits)
+			if #bits < 6 then
+				return ""
+			end
+			local n = 0
+			for i = 1, 6 do
+				n = n + (bits:sub(i, i) == "1" and 2 ^ (6 - i) or 0)
+			end
+			return chars:sub(n + 1, n + 1)
+		end) .. ({ "", "==", "=" })[#s % 3 + 1]
+	)
+end
+
+local function write_file(path, content)
+	local f = io.open(path, "wb")
+	if not f then
+		return false
+	end
+	f:write(content)
+	f:close()
+	return true
+end
+
+local function ensure_picker_dir()
+	if write_file(picker_preview_cmd, PREVIEW_SCRIPT) then
+		return true
+	end
+	wezterm.run_child_process({ "cmd", "/c", "mkdir", picker_dir })
+	return write_file(picker_preview_cmd, PREVIEW_SCRIPT)
+end
+
+local function pane_cwd(pane)
+	local cwd = pane:get_current_working_dir()
+	if not cwd then
+		return ""
+	end
+	local path = cwd.file_path or tostring(cwd)
+	return (path:gsub("^/(%a:)", "%1"))
+end
+
+local function workspace_preview(name)
+	local out = {}
+	for _, win in ipairs(wezterm.mux.all_windows()) do
+		if win:get_workspace() == name then
+			local active = win:active_tab():active_pane()
+			local screen = {}
+			for line in (active:get_lines_as_escapes() .. "\n"):gmatch("(.-)\r?\n") do
+				table.insert(screen, line)
+			end
+			while #screen > 0 and screen[#screen]:gsub("\x1b%[[%d;:]*m", ""):match("^%s*$") do
+				table.remove(screen)
+			end
+			table.insert(out, table.concat(screen, "\n") .. "\x1b[0m")
+			table.insert(out, "")
+			table.insert(out, "──── tabs ────")
+			for i, t in ipairs(win:tabs_with_info()) do
+				local title = t.tab:get_title()
+				if title == "" then
+					title = t.tab:active_pane():get_title()
+				end
+				table.insert(out, string.format("%s %d: %s", t.is_active and "▶" or " ", i, title))
+				for _, p in ipairs(t.tab:panes_with_info()) do
+					table.insert(
+						out,
+						string.format("     %s %s  %s", p.is_active and "●" or "·", p.pane:get_title(), pane_cwd(p.pane))
+					)
+				end
+			end
+		end
+	end
+	return table.concat(out, "\n")
+end
+
+local function pick_seq(value)
+	return "\x1b]1337;SetUserVar=" .. PICK_VAR .. "=" .. base64(value) .. "\x07"
+end
+
+local function pick_entry(kind, key, label, value)
+	return table.concat({ kind, key, label, pick_seq(value) }, "\t")
+end
+
+local open_workspace_picker = wezterm.action_callback(function(window, pane)
+	if not ensure_picker_dir() then
+		wezterm.log_error("workspace picker: cannot write to " .. picker_dir)
+		return
+	end
+	local current = window:active_workspace()
+	local lines, open = {}, {}
+	for i, name in ipairs(wezterm.mux.get_workspace_names()) do
+		open[name] = true
+		if name ~= current then
+			local file = picker_dir .. "\\ws-" .. i .. ".txt"
+			write_file(file, workspace_preview(name))
+			table.insert(lines, pick_entry("ws", file, "● " .. name, "ws\t" .. name))
+		end
+	end
+	for _, d in ipairs(zoxide_dirs()) do
+		if not open[d.label] then
+			local kind = d.is_network and "net" or "dir"
+			table.insert(lines, pick_entry(kind, d.path, "  " .. d.label, "dir\t" .. d.path .. "\t" .. d.label))
+		end
+	end
+	write_file(picker_list, table.concat(lines, "\n") .. "\n")
+
+	-- Font size is per window, which is fine while the picker is zoomed over everything.
+	local overrides = window:get_config_overrides() or {}
+	picker_saved_overrides = {}
+	for k, v in pairs(overrides) do
+		picker_saved_overrides[k] = v
+	end
+	overrides.font_size = PICKER_FONT_SIZE
+	window:set_config_overrides(overrides)
+
+	local quit = "become(echo(" .. pick_seq("cancel") .. "& timeout /t 10 >nul)"
+	local picker = pane:split({
+		direction = "Bottom",
+		domain = "CurrentPaneDomain",
+		set_environment_variables = { FZF_DEFAULT_COMMAND = 'type "' .. picker_list .. '"' },
+		args = {
+			"fzf",
+			"--layout=reverse",
+			"--delimiter=\t",
+			"--with-nth=3",
+			"--tiebreak=index",
+			"--prompt=workspace> ",
+			"--header=" .. current .. "  ·  esc cancel  ·  ctrl-u/d scroll preview",
+			"--preview-window=right,75%,nowrap,follow,border-left",
+			"--preview=\"" .. picker_preview_cmd .. "\" {1} {2}",
+			"--bind=enter:become(echo({r4}& timeout /t 10 >nul)",
+			"--bind=esc:" .. quit .. ",ctrl-c:" .. quit .. ",ctrl-g:" .. quit .. ",ctrl-q:" .. quit,
+			"--bind=ctrl-u:preview-half-page-up,ctrl-d:preview-half-page-down",
+		},
+	})
+	picker:activate()
+	picker:tab():set_zoomed(true)
+	picker_pane_id = picker:pane_id()
+end)
+
+wezterm.on("user-var-changed", function(window, pane, name, value)
+	if name ~= PICK_VAR or pane:pane_id() ~= picker_pane_id then
+		return
+	end
+	picker_pane_id = nil
+	window:set_config_overrides(picker_saved_overrides or {})
+	local kind, target, label = value:match("^(%a+)\t([^\t]*)\t?(.*)$")
+	wezterm.GLOBAL.previous_workspace = window:active_workspace()
+	if kind == "ws" then
+		window:perform_action(wezterm.action.SwitchToWorkspace({ name = target }), pane)
+	elseif kind == "dir" then
+		window:perform_action(
+			wezterm.action.SwitchToWorkspace({ name = label, spawn = { label = "Workspace: " .. label, cwd = target } }),
+			pane
+		)
+		wezterm.background_child_process({ "zoxide", "add", target })
+	end
+	pane:send_text("q")
+end)
+
+table.insert(config.keys, { key = "S", mods = "LEADER|SHIFT", action = open_workspace_picker })
+
+-- Focus a pane on request (Claude Code toast click) =========
+-- ~/.claude/scripts/claude-focus.ps1 drops a tab-separated request in this file:
+-- "local <pane id>" or "mux <workspace> <window #> <tab #> <left> <top>".
+-- Mux server pane ids mean nothing here (and `wezterm cli` run from the GUI answers
+-- with the GUI's own ids), so mux panes come as their place in the server's layout.
+local FOCUS_REQUEST = (os.getenv("TEMP") or wezterm.home_dir) .. "\\wezterm-focus-request"
+
+local function take_focus_request()
+	local f = io.open(FOCUS_REQUEST, "r")
+	if not f then
+		return
+	end
+	local content = f:read("*a")
+	f:close()
+	-- Every GUI window polls; only the one whose remove succeeds handles it.
+	if not os.remove(FOCUS_REQUEST) then
+		return
+	end
+	local fields = {}
+	for field in (content:gsub("[\r\n]+$", "") .. "\t"):gmatch("([^\t]*)\t") do
+		table.insert(fields, field)
+	end
+	return fields
+end
+
+local function find_mux_pane(workspace, win_n, tab_n, left, top)
+	local wins = {}
+	for _, w in ipairs(wezterm.mux.all_windows()) do
+		if w:get_workspace() == workspace and w:active_pane():get_domain_name() == MUX_DOMAIN then
+			table.insert(wins, w)
+		end
+	end
+	table.sort(wins, function(a, b)
+		return a:window_id() < b:window_id()
+	end)
+	local tab = wins[win_n] and wins[win_n]:tabs()[tab_n]
+	if not tab then
+		return
+	end
+	for _, p in ipairs(tab:panes_with_info()) do
+		if p.left == left and p.top == top then
+			return p.pane
+		end
+	end
+end
+
+wezterm.on("update-status", function(window, _)
+	local req = take_focus_request()
+	if not req then
+		return
+	end
+	local pane
+	if req[1] == "mux" then
+		pane = find_mux_pane(req[2], tonumber(req[3]), tonumber(req[4]), tonumber(req[5]), tonumber(req[6]))
+	elseif req[1] == "local" then
+		pane = wezterm.mux.get_pane(tonumber(req[2]))
+	end
+	if not pane then
+		wezterm.log_error("focus request: no pane for " .. table.concat(req, " "))
+		return
+	end
+	local mux_win = pane:tab():window()
+	local workspace = mux_win:get_workspace()
+	if window:active_workspace() ~= workspace then
+		wezterm.GLOBAL.previous_workspace = window:active_workspace()
+		window:perform_action(wezterm.action.SwitchToWorkspace({ name = workspace }), window:active_pane())
+	end
+	pane:tab():activate()
+	pane:activate()
+	local gui_win = mux_win:gui_window() or window
+	gui_win:focus()
+end)
 {{- $hasHostLabel := false }}{{ range .sshDomains }}{{ if dig "hostLabel" "" . }}{{ $hasHostLabel = true }}{{ end }}{{ end }}
 {{- if $hasHostLabel }}
 

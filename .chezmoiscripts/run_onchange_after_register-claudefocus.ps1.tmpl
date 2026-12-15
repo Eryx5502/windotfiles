@@ -1,0 +1,22 @@
+# Register the claudefocus: URL protocol that Claude Code's toast notifications
+# launch on click (see ~/.claude/scripts/claude-notify.ps1).
+#
+# conhost --headless runs the handler without any console window; launching pwsh
+# directly would flash one (or open Windows Terminal).
+#
+# Templated on purpose: the rendered content changes with the home directory,
+# which is what makes run_onchange_ re-run this on a different machine.
+
+$handler = [IO.Path]::GetFullPath((Join-Path '{{ .chezmoi.homeDir }}' '.claude\scripts\claude-focus.ps1'))
+$pwsh = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
+if (-not $pwsh) {
+    Write-Host "pwsh not found - skipping claudefocus: protocol registration."
+    return
+}
+
+$key = 'HKCU:\Software\Classes\claudefocus'
+New-Item -Path "$key\shell\open\command" -Force | Out-Null
+Set-Item -Path $key -Value 'URL:Claude focus WezTerm pane'
+New-ItemProperty -Path $key -Name 'URL Protocol' -Value '' -Force | Out-Null
+Set-Item -Path "$key\shell\open\command" -Value "`"$env:SystemRoot\System32\conhost.exe`" --headless `"$pwsh`" -NoProfile -ExecutionPolicy Bypass -File `"$handler`" `"%1`""
+Write-Host "claudefocus: protocol registered -> $handler"

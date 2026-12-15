@@ -1,0 +1,15 @@
+{{- /* chezmoi:modify-template */ -}}
+{{- /* Only "hooks" is managed: the rest of settings.json holds machine-local and
+       internal values (permissions, plugin marketplaces) that stay out of this repo. */ -}}
+{{- $settings := dict -}}
+{{- if .chezmoi.stdin | trim -}}
+{{-   $settings = fromJson .chezmoi.stdin -}}
+{{- end -}}
+{{- $notify := printf "pwsh -NoProfile -ExecutionPolicy Bypass -File \"%s/.claude/scripts/claude-notify.ps1\"" .chezmoi.homeDir -}}
+{{- $hook := dict "type" "command" -}}
+{{- $hooks := dict
+      "Notification" (list (dict "matcher" "" "hooks" (list (merge (dict "command" (printf "%s -Title \"Clawd\" -Text \"HUMAN INTERFACE REQUIRED\" -Sound Default" $notify)) $hook))))
+      "Stop" (list (dict "matcher" "" "hooks" (list (merge (dict "command" (printf "%s -Title \"Claude Code\" -Text \"ENTERING STANDBY MODE\" -Sound IM" $notify)) $hook))))
+-}}
+{{- $_ := set $settings "hooks" $hooks -}}
+{{- toPrettyJson "  " $settings -}}
