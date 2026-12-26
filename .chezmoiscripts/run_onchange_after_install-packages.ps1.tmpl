@@ -9,20 +9,22 @@
 
 $ErrorActionPreference = 'Continue'
 
+{{- /* excludePackages (machine-local, see .chezmoidata.yaml) drops ids from every list. */}}
+{{- $skip := .excludePackages | default list }}
 $wingetUser = @(
-{{- range .packages.winget }}
+{{- range .packages.winget }}{{ if not (has . $skip) }}
     '{{ . }}'
-{{- end }}
+{{- end }}{{ end }}
 )
 $wingetAdmin = @(
-{{- range .packages.wingetAdmin }}
+{{- range .packages.wingetAdmin }}{{ if not (has . $skip) }}
     '{{ . }}'
-{{- end }}
+{{- end }}{{ end }}
 )
 $psModules = @(
-{{- range .packages.psgallery }}
+{{- range .packages.psgallery }}{{ if not (has . $skip) }}
     '{{ . }}'
-{{- end }}
+{{- end }}{{ end }}
 )
 
 $isAdmin = ([Security.Principal.WindowsPrincipal] `

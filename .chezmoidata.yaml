@@ -6,6 +6,13 @@ dev:
 vs:
   root: 'C:\Program Files\Microsoft Visual Studio\18\Community'
 
+# Package ids from .chezmoidata/packages.yaml this machine should never install.
+# Set machine-locally in ~/.config/chezmoi/chezmoi.toml, e.g.:
+#
+#   [data]
+#       excludePackages = ["Slik.Subversion"]
+excludePackages: []
+
 # Prepended to every wezterm workspace name this machine creates ("claude" and the
 # folder workspaces from LEADER+s). Set it on machines you attach to over SSH,
 # e.g. workspacePrefix = "work:", so their workspaces never merge with
