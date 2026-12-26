@@ -19,6 +19,10 @@ excludePackages: []
 # same-named local ones in the switcher. Empty: names are left as they are.
 workspacePrefix: ''
 
+# Name of the workspace wezterm starts in (and the mux server spawns at boot),
+# after workspacePrefix. Override per machine, e.g. defaultWorkspace = "main".
+defaultWorkspace: 'mantis'
+
 # Empty by design: real SSH targets are machine-local and must NOT live in this
 # public repo. Add them in ~/.config/chezmoi/chezmoi.toml, one block each:
 #

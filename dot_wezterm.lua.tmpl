@@ -399,7 +399,7 @@ config.window_padding = {
 	bottom = 0,
 }
 
-config.default_workspace = "{{ .workspacePrefix }}mantis"
+config.default_workspace = "{{ .workspacePrefix }}{{ .defaultWorkspace }}"
 config.window_decorations = "RESIZE"
 -- config.window_background_opacity = 0.97
 
@@ -431,7 +431,7 @@ wezterm.on("mux-startup", function()
 	local mux = wezterm.mux
 	-- Only pin the cwd where it exists: spawning into a missing directory fails.
 	local dev_root = "{{ .dev.root | replace "\\" "/" }}/dotnet"
-	mux.spawn_window({ workspace = "{{ .workspacePrefix }}mantis", cwd = #wezterm.glob(dev_root) > 0 and dev_root or nil })
+	mux.spawn_window({ workspace = "{{ .workspacePrefix }}{{ .defaultWorkspace }}", cwd = #wezterm.glob(dev_root) > 0 and dev_root or nil })
 end)
 
 -- Plugins =================
