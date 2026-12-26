@@ -46,7 +46,7 @@ packages:
 
   psgallery:
     - PSFzf # required: Ctrl+T / Ctrl+R in the profile
-    # - BurntToast
+    - BurntToast # required: toast notifications in ~/.claude/scripts/claude-notify.ps1
     # - Microsoft.PowerToys.Configure
 
 # ===========================================================================
